@@ -1,0 +1,39 @@
+{
+  "name": "nesting-proxy",
+  "version": "0.1.1",
+  "description": "IP diversity via SNI relay routing through CF Workers",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./auth": "./src/auth.mjs",
+    "./deploy": "./src/deploy.mjs",
+    "./validation": "./src/proxy-validation.mjs",
+    "./worker": "./src/worker.js"
+  },
+  "files": [
+    "src/",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "proxy",
+    "cloudflare",
+    "workers",
+    "sni",
+    "ip-rotation",
+    "socks5",
+    "anycast"
+  ],
+  "author": "Project contributors",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ydddp/nesting-proxy.git"
+  },
+  "license": "MIT"
+}
