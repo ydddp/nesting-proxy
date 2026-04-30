@@ -153,19 +153,21 @@ export class RoutePool {
   }
 
   async fetch(targetUrl, init = {}) {
-    const payload = buildRequest(targetUrl, init);
+    const { route: pinnedRoute, ...requestInit } = init;
+    const payload = buildRequest(targetUrl, requestInit);
+    const fixedRoute = pinnedRoute ? this._resolvePinnedRoute(pinnedRoute) : null;
     let lastError;
     const failedRoutes = new Set();
 
     for (let attempt = 0; attempt <= this._retries; attempt++) {
-      const route = this.nextRoute();
+      const route = fixedRoute || this.nextRoute();
       if (!route) throw lastError || new Error('No healthy routes');
 
       try {
         const json = await this._rawFetch(route, '/proxy', {
           method: 'POST',
           body: JSON.stringify(payload),
-          timeout: init.timeout ?? this._timeout,
+          timeout: requestInit.timeout ?? this._timeout,
         });
 
         if (json.error) throw new Error(json.error);
@@ -187,6 +189,23 @@ export class RoutePool {
     }
 
     throw lastError;
+  }
+
+  _resolvePinnedRoute(route) {
+    const resolved = typeof route === 'string'
+      ? this._routes.find(r => r.name === route)
+      : route;
+    if (!resolved) {
+      throw new Error(`Pinned route not found: ${route}`);
+    }
+    const now = Date.now();
+    if (!resolved.healthy) {
+      throw new Error(`Pinned route is not healthy: ${resolved.name || '<unknown>'}`);
+    }
+    if (resolved._disabledUntil && resolved._disabledUntil > now) {
+      throw new Error(`Pinned route is disabled: ${resolved.name || '<unknown>'}`);
+    }
+    return resolved;
   }
 
   _recordRouteSuccess(route) {

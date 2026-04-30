@@ -38,7 +38,7 @@ pool.destroy();
 ## API
 
 - **`createPool(opts)`** — Create a route pool (SNI / proxy crawl / auto-refresh)
-- **`pool.fetch(url, opts?)`** — Proxied request with round-robin + retry
+- **`pool.fetch(url, opts?)`** — Proxied request with round-robin + retry; `opts.route` pins a route
 - **`pool.status()`** — Route status overview
 - **`crawlProxies(opts)`** — Crawl and validate SOCKS5 proxies locally
 - **`validateCloudflareTrace(proxy, opts?)`** — Request Cloudflare trace through a proxy and return colo

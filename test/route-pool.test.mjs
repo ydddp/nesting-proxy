@@ -287,6 +287,121 @@ describe('RoutePool', () => {
       assert.equal(callCount, 2);
     });
 
+    it('pins fetch to a route by name', async () => {
+      const transport = mockTransport({
+        proxy: { status: 200, headers: {}, body: 'ok', cf_colo: 'LAX' },
+      });
+      const pool = new RoutePool({
+        routes: [
+          { name: 'a', worker: 'https://a.workers.dev' },
+          { name: 'b', worker: 'https://b.workers.dev' },
+        ],
+        _transport: transport,
+      });
+      pool._routes.forEach(r => r.healthy = true);
+
+      const res = await pool.fetch('https://target.com', { route: 'b' });
+
+      assert.equal(res.route, 'b');
+      assert.equal(transport.calls[0].url, 'https://b.workers.dev/proxy');
+    });
+
+    it('pins fetch to a route object returned by nextRoute', async () => {
+      const transport = mockTransport({
+        proxy: { status: 200, headers: {}, body: 'ok', cf_colo: 'LAX' },
+      });
+      const pool = new RoutePool({
+        routes: [
+          { name: 'a', worker: 'https://a.workers.dev' },
+          { name: 'b', worker: 'https://b.workers.dev' },
+        ],
+        _transport: transport,
+      });
+      pool._routes.forEach(r => r.healthy = true);
+      const route = pool.nextRoute();
+
+      const res = await pool.fetch('https://target.com', { route });
+
+      assert.equal(res.route, 'a');
+      assert.equal(transport.calls[0].url, 'https://a.workers.dev/proxy');
+    });
+
+    it('does not serialize route pinning into the Worker envelope', async () => {
+      const transport = mockTransport({
+        proxy: { status: 200, headers: {}, body: 'ok', cf_colo: 'LAX' },
+      });
+      const pool = new RoutePool({
+        routes: [{ name: 'a', worker: 'https://a.workers.dev' }],
+        _transport: transport,
+      });
+      pool._routes[0].healthy = true;
+
+      await pool.fetch('https://target.com', { route: 'a', method: 'POST', body: 'payload' });
+
+      const body = JSON.parse(transport.calls[0].options.body);
+      assert.equal(body.route, undefined);
+      assert.equal(body.method, 'POST');
+      assert.equal(body.body, 'payload');
+    });
+
+    it('retries a pinned route without falling back to another route', async () => {
+      const calls = [];
+      const transport = {
+        async directFetch(url) {
+          calls.push(url);
+          throw new Error('pinned fail');
+        },
+        async sniFetch() { throw new Error('not used'); },
+        async proxyFetch() { throw new Error('not used'); },
+      };
+      const pool = new RoutePool({
+        routes: [
+          { name: 'a', worker: 'https://a.workers.dev' },
+          { name: 'b', worker: 'https://b.workers.dev' },
+        ],
+        retries: 1,
+        retryBaseMs: 0,
+        _transport: transport,
+      });
+      pool._routes.forEach(r => r.healthy = true);
+
+      await assert.rejects(() => pool.fetch('https://target.com', { route: 'b' }), /pinned fail/);
+
+      assert.deepStrictEqual(calls, [
+        'https://b.workers.dev/proxy',
+        'https://b.workers.dev/proxy',
+      ]);
+    });
+
+    it('rejects pinned unhealthy or disabled routes without fallback', async () => {
+      const transport = mockTransport({
+        proxy: { status: 200, headers: {}, body: 'ok', cf_colo: 'LAX' },
+      });
+      const pool = new RoutePool({
+        routes: [
+          { name: 'a', worker: 'https://a.workers.dev' },
+          { name: 'b', worker: 'https://b.workers.dev' },
+        ],
+        _transport: transport,
+      });
+      pool._routes[0].healthy = false;
+      pool._routes[1].healthy = true;
+      pool._routes[1]._disabledUntil = Date.now() + 10000;
+
+      await assert.rejects(() => pool.fetch('https://target.com', { route: 'a' }), /Pinned route is not healthy/);
+      await assert.rejects(() => pool.fetch('https://target.com', { route: 'b' }), /Pinned route is disabled/);
+      assert.equal(transport.calls.length, 0);
+    });
+
+    it('rejects an unknown pinned route name', async () => {
+      const pool = new RoutePool({
+        routes: [{ name: 'a', worker: 'https://a.workers.dev' }],
+      });
+      pool._routes[0].healthy = true;
+
+      await assert.rejects(() => pool.fetch('https://target.com', { route: 'missing' }), /Pinned route not found: missing/);
+    });
+
     it('throws when all routes exhausted', async () => {
       const transport = mockTransport({ proxy: new Error('all dead') });
       const pool = new RoutePool({

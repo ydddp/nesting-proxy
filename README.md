@@ -38,7 +38,7 @@ pool.destroy();
 ## API
 
 - **`createPool(opts)`** — 一行创建路线池（SNI / 代理爬取 / 自动刷新）
-- **`pool.fetch(url, opts?)`** — 代理请求，自动轮询 + 重试
+- **`pool.fetch(url, opts?)`** — 代理请求，自动轮询 + 重试；`opts.route` 可锁定路线
 - **`pool.status()`** — 路线状态概览
 - **`crawlProxies(opts)`** — 本机抓取并验证 SOCKS5 代理
 - **`validateCloudflareTrace(proxy, opts?)`** — 通过代理请求 Cloudflare trace，返回 colo
