@@ -1,7 +1,7 @@
 {
   "name": "nesting-proxy",
-  "version": "0.1.1",
-  "description": "IP diversity via SNI relay routing through CF Workers",
+  "version": "0.2.0",
+  "description": "Worker-first IP diversity route pool with local SOCKS5 crawling",
   "type": "module",
   "exports": {
     ".": "./src/index.mjs",
@@ -13,6 +13,7 @@
   "files": [
     "src/",
     "README.md",
+    "README.en.md",
     "LICENSE"
   ],
   "keywords": [

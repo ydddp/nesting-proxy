@@ -63,23 +63,21 @@ describe('formatOutput', () => {
 });
 
 describe('crawlProxies', () => {
-  it('缺少 workerUrl 时抛出错误', async () => {
-    await assert.rejects(
-      () => crawlProxies({}),
-      /workerUrl/
-    );
+  it('不传 workerUrl 且 sources 为空时返回空数组', async () => {
+    const result = await crawlProxies({ sources: [] });
+    assert.deepStrictEqual(result, []);
+    assert.deepStrictEqual(result._sourceStats, []);
   });
 
-  it('通过 Worker 抓取并提取代理', async () => {
+  it('本机抓取并提取代理', async () => {
     const s1 = await startTcpServer();
     const s2 = await startTcpServer();
     try {
-      mockFetch(async () => workerEnvelope(
+      mockFetch(async () => new Response(
         `127.0.0.1:${s1.port}\n127.0.0.1:${s2.port}\n127.0.0.1:1\n`
       ));
 
       const result = await crawlProxies({
-        workerUrl: 'https://fake.workers.dev/proxy',
         sources: ['https://source1.test/socks5.txt'],
         validation: 'tcp',
         trackHealth: false,
@@ -90,6 +88,55 @@ describe('crawlProxies', () => {
     } finally {
       s1.srv.close();
       s2.srv.close();
+    }
+  });
+
+  it('无 workerHost 时默认使用 tcp 验证', async () => {
+    const s1 = await startTcpServer();
+    try {
+      mockFetch(async () => new Response(`127.0.0.1:${s1.port}\n`));
+
+      const result = await crawlProxies({
+        sources: ['https://source1.test/socks5.txt'],
+      });
+
+      assert.deepStrictEqual(result, [`socks5://127.0.0.1:${s1.port}`]);
+    } finally {
+      s1.srv.close();
+    }
+  });
+
+  it('显式 connect 验证仍要求 workerHost 或 workerUrl', async () => {
+    mockFetch(async () => new Response('127.0.0.1:1\n'));
+
+    await assert.rejects(
+      () => crawlProxies({
+        sources: ['https://source1.test/socks5.txt'],
+        validation: 'connect',
+      }),
+      /workerHost or workerUrl/,
+    );
+  });
+
+  it('显式传 workerUrl 时通过 Worker 抓源', async () => {
+    const s1 = await startTcpServer();
+    const fetchUrls = [];
+    try {
+      mockFetch(async (url) => {
+        fetchUrls.push(url);
+        return workerEnvelope(`127.0.0.1:${s1.port}\n`);
+      });
+
+      const result = await crawlProxies({
+        workerUrl: 'https://fake.workers.dev/proxy',
+        sources: ['https://source1.test/socks5.txt'],
+        validation: 'tcp',
+      });
+
+      assert.equal(result.length, 1);
+      assert.deepStrictEqual(fetchUrls, ['https://fake.workers.dev/proxy']);
+    } finally {
+      s1.srv.close();
     }
   });
 
@@ -126,7 +173,6 @@ describe('crawlProxies', () => {
       });
 
       const result = await crawlProxies({
-        workerUrl: 'https://fake.workers.dev/proxy',
         sources: ['https://fail.test/bad.txt', 'https://good.test/socks5.txt'],
         validation: 'tcp',
         trackHealth: false,
@@ -145,7 +191,6 @@ describe('crawlProxies', () => {
       mockFetch(async () => workerEnvelope(`127.0.0.1:${s1.port}\n`));
 
       const result = await crawlProxies({
-        workerUrl: 'https://fake.workers.dev/proxy',
         sources: ['https://a.test/s5.txt', 'https://b.test/s5.txt'],
         validation: 'tcp',
         trackHealth: false,
@@ -164,7 +209,6 @@ describe('crawlProxies', () => {
 
       const calls = [];
       await crawlProxies({
-        workerUrl: 'https://fake.workers.dev/proxy',
         sources: ['https://test.test/s5.txt'],
         validation: 'tcp',
         trackHealth: false,
@@ -181,15 +225,34 @@ describe('crawlProxies', () => {
   });
 
   it('过滤无效端口', async () => {
-    mockFetch(async () => workerEnvelope('1.2.3.4:0\n5.6.7.8:99999\n'));
+    mockFetch(async () => new Response('1.2.3.4:0\n5.6.7.8:99999\n'));
 
     const result = await crawlProxies({
-      workerUrl: 'https://fake.workers.dev/proxy',
       sources: ['https://test.test/s5.txt'],
       validation: 'tcp',
       trackHealth: false,
     });
 
     assert.equal(result.length, 0);
+  });
+
+  it('detailed 模式返回源健康和代理元数据', async () => {
+    const s1 = await startTcpServer();
+    try {
+      mockFetch(async () => new Response(`127.0.0.1:${s1.port}\n`));
+
+      const result = await crawlProxies({
+        sources: ['https://source.test/s5.txt'],
+        validation: 'tcp',
+        detailed: true,
+      });
+
+      assert.deepStrictEqual(result.proxies, [`socks5://127.0.0.1:${s1.port}`]);
+      assert.deepStrictEqual(result.sourceStats, [{ url: 'https://source.test/s5.txt', fetched: 1, alive: 1 }]);
+      assert.equal(result.proxyMeta[0].url, `socks5://127.0.0.1:${s1.port}`);
+      assert.deepStrictEqual(result.proxyMeta[0].sources, ['https://source.test/s5.txt']);
+    } finally {
+      s1.srv.close();
+    }
   });
 });

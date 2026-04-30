@@ -1,7 +1,7 @@
 // src/crawl-proxies.mjs
 // SOCKS5 代理爬虫核心 — 纯逻辑，无 console 输出，无源健康追踪
 import { withConcurrency, tcpProbe } from './utils.mjs';
-import { validateProxy } from './proxy-validation.mjs';
+import { validateCloudflareTrace, validateProxy } from './proxy-validation.mjs';
 import { authHeaders } from './auth.mjs';
 
 // ── 源列表 ────────────────────────────────────────────────────────
@@ -56,15 +56,20 @@ export function urlLabel(url) {
 
 export async function fetchSource(url, workerUrl, token) {
   try {
-    const res = await fetch(workerUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-      body: JSON.stringify({ target_url: url, method: 'GET' }),
-      signal: AbortSignal.timeout(FETCH_TIMEOUT),
-    });
+    const res = workerUrl
+      ? await fetch(workerUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+          body: JSON.stringify({ target_url: url, method: 'GET' }),
+          signal: AbortSignal.timeout(FETCH_TIMEOUT),
+        })
+      : await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    return extractProxies((data.body || '').trim());
+    if (workerUrl) {
+      const data = await res.json();
+      return extractProxies((data.body || '').trim());
+    }
+    return extractProxies(await res.text());
   } catch (e) {
     throw new Error(`${urlLabel(url)}: ${e.message}`);
   }
@@ -73,42 +78,70 @@ export async function fetchSource(url, workerUrl, token) {
 /**
  * 爬取并验证 SOCKS5 代理（纯逻辑版本，无日志输出）
  * @param {Object} opts
- * @param {string} opts.workerUrl - CF Worker /proxy 端点（必填）
+ * @param {string} [opts.workerUrl] - 可选 CF Worker /proxy 端点；未传时本机直接抓源
+ * @param {string} [opts.workerHost] - connect/health 验证目标 Worker host
  * @param {string[]} [opts.sources] - 代理源 URL
  * @param {boolean} [opts.fastOnly=false] - 仅 fast 源
  * @param {number} [opts.concurrency=200] - TCP 验证并发
  * @param {number} [opts.timeout=3000] - TCP 验证超时 ms
  * @param {string} [opts.token] - Worker 鉴权 token
- * @param {'tcp'|'connect'|'health'} [opts.validation='connect'] - 代理验证模式
+ * @param {'tcp'|'connect'|'health'} [opts.validation] - 代理验证模式；有 workerHost 时默认 connect，否则默认 tcp
+ * @param {'tcp'|'cloudflare-trace'} [opts.prefilter='tcp'] - Worker 验证前的本机预筛
+ * @param {boolean} [opts.detailed=false] - 返回 proxies/sourceStats/proxyMeta 详情
  * @param {(done: number, total: number, passed: number) => void} [opts.onProgress]
  * @param {(url: string, count: number) => void} [opts.onSource] - 每源完成回调
  * @param {(url: string, error: Error) => void} [opts.onSourceError] - 源失败回调
- * @returns {Promise<string[]>} 'socks5://ip:port' 数组
+ * @param {(stats: Array<{url: string, fetched: number, alive: number}>) => void} [opts.onSourceHealth]
+ * @returns {Promise<string[]|{proxies: string[], sourceStats: object[], proxyMeta: object[]}>}
  */
 export async function crawlProxies({
-  workerUrl, sources, fastOnly, concurrency, timeout, token, validation = 'connect', onProgress, onSource, onSourceError,
+  workerUrl,
+  workerHost,
+  sources,
+  fastOnly,
+  concurrency,
+  timeout,
+  token,
+  validation,
+  prefilter = 'tcp',
+  detailed = false,
+  onProgress,
+  onSource,
+  onSourceError,
+  onSourceHealth,
 }) {
-  if (!workerUrl) throw new Error('workerUrl is required');
-
   const srcList = sources || (fastOnly ? FAST_SOURCES : ALL_SOURCES);
   const conc = concurrency || 200;
   const tcpTimeout = timeout || 3000;
-  const workerHost = new URL(workerUrl).hostname;
+  const targetWorkerHost = workerHost || (workerUrl ? new URL(workerUrl).hostname : null);
+  const validationMode = validation || (targetWorkerHost ? 'connect' : 'tcp');
 
-  const allProxies = new Set();
+  const allProxies = new Map();
+  const sourceStats = srcList.map(url => ({ url, fetched: 0, alive: 0 }));
+  const sourceIndex = new Map(sourceStats.map((s, i) => [s.url, i]));
 
   for (const url of srcList) {
     try {
       const proxies = await fetchSource(url, workerUrl, token);
-      for (const p of proxies) allProxies.add(p);
+      sourceStats[sourceIndex.get(url)].fetched = proxies.length;
+      for (const p of proxies) {
+        if (!allProxies.has(p)) allProxies.set(p, { sources: new Set() });
+        allProxies.get(p).sources.add(url);
+      }
       if (onSource) onSource(url, proxies.length);
     } catch (e) {
       if (onSourceError) onSourceError(url, e);
     }
   }
 
-  const proxyList = [...allProxies];
-  if (proxyList.length === 0) return [];
+  const proxyList = [...allProxies.keys()];
+  if (proxyList.length === 0) return finishResult([], sourceStats, [], detailed);
+  if (validationMode !== 'tcp' && !targetWorkerHost) {
+    throw new Error('workerHost or workerUrl is required for connect/health proxy validation');
+  }
+  if (!['tcp', 'cloudflare-trace'].includes(prefilter)) {
+    throw new Error(`Unsupported proxy prefilter: ${prefilter}`);
+  }
 
   let done = 0;
   let passed = 0;
@@ -127,14 +160,45 @@ export async function crawlProxies({
       port,
       url: `socks5://${ip}:${port}`,
     };
-    const ok = validation === 'tcp'
-      ? await tcpProbe(ip, port, tcpTimeout)
-      : await validateProxy(proxyInfo, { workerHost, validation, timeout: tcpTimeout, token });
+    let colo = null;
+    let ok = false;
+    if (prefilter === 'cloudflare-trace') {
+      const trace = await validateCloudflareTrace(proxyInfo, { timeout: tcpTimeout });
+      ok = trace.ok;
+      colo = trace.colo || null;
+    } else if (validationMode === 'tcp') {
+      ok = await tcpProbe(ip, port, tcpTimeout);
+    } else {
+      ok = true;
+    }
+
+    if (ok && validationMode !== 'tcp') {
+      ok = await validateProxy(proxyInfo, {
+        workerHost: targetWorkerHost,
+        validation: validationMode,
+        timeout: tcpTimeout,
+        token,
+      });
+    }
+
     done++;
-    if (ok) passed++;
+    if (ok) {
+      passed++;
+      for (const source of allProxies.get(proxy).sources) {
+        sourceStats[sourceIndex.get(source)].alive++;
+      }
+    }
     if (onProgress) onProgress(done, proxyList.length, passed);
-    return ok ? proxyInfo.url : null;
+    return ok ? { url: proxyInfo.url, colo, sources: [...allProxies.get(proxy).sources] } : null;
   });
 
-  return working;
+  if (onSourceHealth) onSourceHealth(sourceStats);
+  return finishResult(working.map(p => p.url), sourceStats, working, detailed);
+}
+
+function finishResult(proxies, sourceStats, proxyMeta, detailed) {
+  if (detailed) return { proxies, sourceStats, proxyMeta };
+  Object.defineProperty(proxies, '_sourceStats', { value: sourceStats, enumerable: false });
+  Object.defineProperty(proxies, '_proxyMeta', { value: proxyMeta, enumerable: false });
+  return proxies;
 }

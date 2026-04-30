@@ -83,12 +83,13 @@ describe('createPool', () => {
     const t = healthyTransport();
     try {
       mock.method(globalThis, 'fetch', async () =>
-        workerEnvelope(`127.0.0.1:${s1.port}\n127.0.0.1:${s2.port}\n`)
+        new Response(`127.0.0.1:${s1.port}\n127.0.0.1:${s2.port}\n`)
       );
 
       const pool = await createPool({
         worker: 'https://w.workers.dev',
         crawl: true,
+        sources: ['https://source.test/s5.txt'],
         validation: 'tcp',
         _transport: t,
       });
@@ -104,7 +105,7 @@ describe('createPool', () => {
     }
   });
 
-  it('crawl 模式用 /proxy 端点抓取源列表', async () => {
+  it('crawl 模式默认本机抓取源列表', async () => {
     const s1 = await startTcpServer();
     const t = healthyTransport();
     const fetchUrls = [];
@@ -117,6 +118,34 @@ describe('createPool', () => {
       const pool = await createPool({
         worker: 'https://w.workers.dev/',
         crawl: true,
+        sources: ['https://source.test/s5.txt'],
+        validation: 'tcp',
+        _transport: t,
+      });
+
+      assert.ok(fetchUrls.length > 0);
+      assert.ok(fetchUrls.every(url => url !== 'https://w.workers.dev/proxy'));
+      pool.destroy();
+    } finally {
+      s1.srv.close();
+    }
+  });
+
+  it('crawlViaWorker: true 时用 /proxy 端点抓取源列表', async () => {
+    const s1 = await startTcpServer();
+    const t = healthyTransport();
+    const fetchUrls = [];
+    try {
+      mock.method(globalThis, 'fetch', async (url) => {
+        fetchUrls.push(url);
+        return workerEnvelope(`127.0.0.1:${s1.port}\n`);
+      });
+
+      const pool = await createPool({
+        worker: 'https://w.workers.dev/',
+        crawl: true,
+        crawlViaWorker: true,
+        sources: ['https://source.test/s5.txt'],
         validation: 'tcp',
         _transport: t,
       });
@@ -134,13 +163,14 @@ describe('createPool', () => {
     const t = healthyTransport();
     try {
       mock.method(globalThis, 'fetch', async () =>
-        workerEnvelope(`127.0.0.1:${s1.port}\n`)
+        new Response(`127.0.0.1:${s1.port}\n`)
       );
 
       const pool = await createPool({
         worker: 'https://w.workers.dev',
         sni: '10.0.0.1',
         crawl: true,
+        sources: ['https://source.test/s5.txt'],
         validation: 'tcp',
         _transport: t,
       });
@@ -166,13 +196,14 @@ describe('createPool', () => {
     const t = healthyTransport();
     try {
       mock.method(globalThis, 'fetch', async () =>
-        workerEnvelope(ports.map(p => `127.0.0.1:${p}`).join('\n'))
+        new Response(ports.map(p => `127.0.0.1:${p}`).join('\n'))
       );
 
       const pool = await createPool({
         worker: 'https://w.workers.dev',
         maxProxyRoutes: 3,
         crawl: true,
+        sources: ['https://source.test/s5.txt'],
         validation: 'tcp',
         _transport: t,
       });
@@ -270,7 +301,7 @@ describe('createPool', () => {
     pool.destroy();
   });
 
-  it('worker 传 /proxy 端点时爬虫仍使用 /proxy 且代理路线使用 base URL', async () => {
+  it('worker 传 /proxy 端点且 crawlViaWorker 时爬虫仍使用 /proxy 且代理路线使用 base URL', async () => {
     const s1 = await startTcpServer();
     const t = healthyTransport();
     const fetchUrls = [];
@@ -283,6 +314,8 @@ describe('createPool', () => {
       const pool = await createPool({
         worker: 'https://w.workers.dev/proxy',
         crawl: true,
+        crawlViaWorker: true,
+        sources: ['https://source.test/s5.txt'],
         validation: 'tcp',
         _transport: t,
       });
@@ -306,12 +339,13 @@ describe('createPool', () => {
       mock.method(globalThis, 'fetch', async () => {
         const port = servers[Math.min(fetchCount, servers.length - 1)].port;
         fetchCount++;
-        return workerEnvelope(`127.0.0.1:${port}\n`);
+        return new Response(`127.0.0.1:${port}\n`);
       });
 
       const pool = await createPool({
         worker: 'https://w.workers.dev/proxy',
         crawl: true,
+        sources: ['https://source.test/s5.txt'],
         validation: 'tcp',
         refreshInterval: 10,
         log: (msg) => logs.push(msg),
@@ -328,6 +362,24 @@ describe('createPool', () => {
     } finally {
       for (const s of servers) s.srv.close();
     }
+  });
+
+  it('requireProxyRoutes 开启时无健康代理路线会失败', async () => {
+    const t = healthyTransport();
+    mock.method(globalThis, 'fetch', async () => new Response(''));
+
+    await assert.rejects(
+      () => createPool({
+        worker: 'https://w.workers.dev',
+        sni: '1.2.3.4',
+        crawl: true,
+        sources: ['https://source.test/s5.txt'],
+        validation: 'tcp',
+        requireProxyRoutes: true,
+        _transport: t,
+      }),
+      /No healthy proxy routes after crawl/,
+    );
   });
 
   it('透传 token 和调度配置到 RoutePool', async () => {
@@ -355,12 +407,13 @@ describe('createPool', () => {
     const logs = [];
     try {
       mock.method(globalThis, 'fetch', async () =>
-        workerEnvelope(`127.0.0.1:${s1.port}\n`)
+        new Response(`127.0.0.1:${s1.port}\n`)
       );
 
       const pool = await createPool({
         worker: 'https://w.workers.dev',
         crawl: true,
+        sources: ['https://source.test/s5.txt'],
         validation: 'tcp',
         log: (msg) => logs.push(msg),
         _transport: t,

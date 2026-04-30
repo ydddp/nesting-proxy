@@ -1,7 +1,7 @@
 import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
-import { validateProxy } from '../src/proxy-validation.mjs';
+import { parseTraceColo, validateProxy } from '../src/proxy-validation.mjs';
 
 const servers = [];
 
@@ -90,5 +90,26 @@ describe('validateProxy', () => {
       ),
       true,
     );
+  });
+
+  it('returns false when proxy closes before CONNECT response', async () => {
+    const closed = await createServer((socket) => socket.end());
+    assert.equal(
+      await validateProxy(
+        { protocol: 'http', host: '127.0.0.1', port: closed.port, url: `http://127.0.0.1:${closed.port}` },
+        { workerHost: 'w.workers.dev', validation: 'connect', timeout: 500 },
+      ),
+      false,
+    );
+  });
+});
+
+describe('parseTraceColo', () => {
+  it('parses Cloudflare trace colo', () => {
+    assert.equal(parseTraceColo('ip=203.0.113.1\ncolo=NRT\n'), 'NRT');
+  });
+
+  it('returns null when trace body has no colo', () => {
+    assert.equal(parseTraceColo('ip=203.0.113.1\n'), null);
   });
 });

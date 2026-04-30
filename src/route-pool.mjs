@@ -40,7 +40,7 @@ export class RoutePool {
       proxy: r.proxy || null,
       volatile: r.volatile || false,
       healthy: false,
-      colo: null,
+      colo: r.colo || null,
       _failCount: 0,
       _healthMs: Infinity,
       _disabledUntil: 0,

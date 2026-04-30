@@ -2,12 +2,12 @@
 
 English | [中文](./README.md)
 
-Route requests through SNI relays / SOCKS5 proxies to different CF colos for non-overlapping exit IP pools. Zero dependencies, Node.js 18+.
+Worker-first IP diversity route pool. Crawl SOCKS5 sources locally, optionally use SNI relays, and route requests through CF Workers for non-overlapping exit IP pools. Zero dependencies, Node.js 18+.
 
 ```
-Direct          → Colo A → IP pool A
-Via SOCKS5      → Colo B → IP pool B
-Via SNI relay   → Colo C → IP pool C
+Direct          -> Colo A -> IP pool A
+Via SOCKS5      -> Colo B -> IP pool B
+Via SNI relay   -> Colo C -> IP pool C
 ```
 
 ## Install
@@ -26,6 +26,8 @@ const pool = await createPool({
   token: process.env.PROXY_TOKEN,
   sni: ['203.0.113.10'],
   crawl: true,
+  prefilter: 'cloudflare-trace',
+  requireProxyRoutes: true,
 });
 
 const res = await pool.fetch('https://api.example.com/data');
@@ -38,6 +40,8 @@ pool.destroy();
 - **`createPool(opts)`** — Create a route pool (SNI / proxy crawl / auto-refresh)
 - **`pool.fetch(url, opts?)`** — Proxied request with round-robin + retry
 - **`pool.status()`** — Route status overview
+- **`crawlProxies(opts)`** — Crawl and validate SOCKS5 proxies locally
+- **`validateCloudflareTrace(proxy, opts?)`** — Request Cloudflare trace through a proxy and return colo
 - **`deployCfWorkers(config)`** — Deploy Workers via API
 
 Subpath imports: `nesting-proxy/auth`, `nesting-proxy/validation`, `nesting-proxy/deploy`, `nesting-proxy/worker`
