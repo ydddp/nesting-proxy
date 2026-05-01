@@ -8,3 +8,4 @@ export { crawlProxies } from './crawl-proxies.mjs';
 export { createPool } from './create-pool.mjs';
 export { authHeaders, mergeHeaders } from './auth.mjs';
 export { parseTraceColo, validateCloudflareTrace, validateProxy } from './proxy-validation.mjs';
+export { parseProxy, scoreProxyCandidate, createProxyReputationStore } from './proxy-reputation.mjs';

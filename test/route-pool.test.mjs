@@ -22,7 +22,7 @@ function mockTransport(responses = {}) {
     },
     async proxyFetch(proxyUrl, host, path, options) {
       calls.push({ type: 'proxy', proxyUrl, host, path, options });
-      const key = path.replace('/', '');
+      const key = path === '/cdn-cgi/trace' ? 'trace' : path.replace('/', '');
       if (responses[key] instanceof Error) throw responses[key];
       return responses[key] || { status: 'ok' };
     },
@@ -201,8 +201,8 @@ describe('RoutePool', () => {
       assert.equal(pool.status().healthy, 6);
     });
 
-    it('checks volatile route colo after health checks', async () => {
-      const transport = mockTransport({ health: { status: 'ok' }, ip: { cf_colo: 'LAX' } });
+    it('checks volatile route trace before Worker health and keeps trace colo', async () => {
+      const transport = mockTransport({ trace: 'colo=LAX\n', health: { status: 'ok' }, ip: { cf_colo: 'LAX' } });
       const pool = new RoutePool({
         routes: [
           { name: 'p1', worker: 'https://w1.workers.dev', proxy: 'http://1.2.3.4:80', volatile: true },
@@ -214,9 +214,22 @@ describe('RoutePool', () => {
       await pool.healthCheck();
 
       const paths = transport.calls.map(c => c.path);
-      assert.deepStrictEqual(paths.slice(0, 2), ['/health', '/health']);
-      assert.deepStrictEqual(paths.slice(2), ['/ip', '/ip']);
+      assert.deepStrictEqual(paths.slice(0, 2), ['/cdn-cgi/trace', '/cdn-cgi/trace']);
+      assert.deepStrictEqual(paths.slice(2), ['/health', '/health']);
       assert.ok(pool.status().routes.every(r => r.colo === 'LAX'));
+    });
+
+    it('does not call Worker /health when volatile trace fails', async () => {
+      const transport = mockTransport({ trace: new Error('trace fail'), health: { status: 'ok' } });
+      const pool = new RoutePool({
+        routes: [{ name: 'p', worker: 'https://w.workers.dev', proxy: 'http://1.2.3.4:80', volatile: true }],
+        _transport: transport,
+      });
+
+      await pool.healthCheck();
+
+      assert.equal(pool.status().healthy, 0);
+      assert.deepStrictEqual(transport.calls.map(c => c.path), ['/cdn-cgi/trace']);
     });
   });
 
@@ -434,6 +447,7 @@ describe('RoutePool', () => {
 
     it('passes token to direct, SNI, and proxy transports', async () => {
       const transport = mockTransport({
+        trace: 'colo=LAX\n',
         health: { status: 'ok' },
         ip: { cf_colo: 'NRT' },
       });
@@ -495,7 +509,7 @@ describe('RoutePool', () => {
 
   describe('proxy routes', () => {
     it('dispatches proxy route to proxyFetch', async () => {
-      const transport = mockTransport({ health: { status: 'ok' }, ip: { cf_colo: 'LAX' } });
+      const transport = mockTransport({ trace: 'colo=LAX\n', health: { status: 'ok' }, ip: { cf_colo: 'LAX' } });
       const pool = new RoutePool({
         routes: [{ name: 'jp-proxy', worker: 'https://w.workers.dev', proxy: 'http://1.2.3.4:8080' }],
         _transport: transport,
@@ -526,7 +540,7 @@ describe('RoutePool', () => {
     });
 
     it('volatile routes get 5s health check timeout', async () => {
-      const transport = mockTransport({ health: { status: 'ok' }, ip: { cf_colo: 'SIN' } });
+      const transport = mockTransport({ trace: 'colo=SIN\n', health: { status: 'ok' }, ip: { cf_colo: 'SIN' } });
       const pool = new RoutePool({
         routes: [{ name: 'p', worker: 'https://w.workers.dev', proxy: 'http://1.2.3.4:80', volatile: true }],
         _transport: transport,
@@ -603,6 +617,10 @@ describe('RoutePool', () => {
       assert.equal(s.routes[1].proxy, false);
       assert.equal(s.routes[2].proxy, true);
       assert.equal(s.routes[2].volatile, true);
+      assert.equal(s.routes[2].qualityScore, 0);
+      assert.equal(s.routes[2].qualityReason, '');
+      assert.equal(s.routes[2].reputationScore, 0);
+      assert.equal(s.routes[2].sourceCount, 0);
     });
   });
 });

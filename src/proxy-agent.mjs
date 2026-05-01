@@ -8,7 +8,7 @@ import tls from 'node:tls';
  * @param {string} proxyUrl  - 代理地址，如 http://1.2.3.4:8080 或 socks5://5.6.7.8:1080
  * @param {string} workerHost - Worker 域名，如 np-proxy.xxx.workers.dev
  * @param {string} path       - 请求路径，如 /health, /proxy
- * @param {object} options    - { method?, body?, headers?, timeout? }
+ * @param {object} options    - { method?, body?, headers?, timeout?, parseJson? }
  */
 export function proxyRequest(proxyUrl, workerHost, path, options = {}) {
   return new Promise((resolve, reject) => {
@@ -197,6 +197,7 @@ function tlsAndRequest(socket, workerHost, path, bodyStr, hasBody, options, time
     readHttpResponse(tlsSocket, (err, body) => {
       destroyAll(socket, tlsSocket);
       if (err) return reject(err);
+      if (options.parseJson === false) return resolve(body);
       try { resolve(JSON.parse(body)); }
       catch { reject(new Error(`Invalid JSON from ${workerHost}${path}: ${body.slice(0, 200)}`)); }
     });

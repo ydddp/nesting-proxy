@@ -2,8 +2,8 @@
 // 便捷 API：一行创建带自动刷新的 RoutePool
 import { RoutePool } from './route-pool.mjs';
 import { crawlProxies, urlLabel } from './crawl-proxies.mjs';
-import { shuffle } from './utils.mjs';
 import { workerBaseUrl, proxyEndpoint } from './worker-url.mjs';
+import { createProxyReputationStore, scoreProxyCandidate } from './proxy-reputation.mjs';
 
 /**
  * 创建并初始化 RoutePool，可选自动爬取代理 + 定时刷新
@@ -15,7 +15,12 @@ import { workerBaseUrl, proxyEndpoint } from './worker-url.mjs';
  * @param {string[]} [opts.sources] - 自定义 SOCKS5 源列表
  * @param {boolean} [opts.crawlFastOnly=false] - 仅 fast 源
  * @param {number} [opts.maxProxyRoutes=20] - 代理路线上限
- * @param {number} [opts.refreshInterval=300000] - 代理刷新间隔 ms，0 禁用
+ * @param {number} [opts.refreshInterval=900000] - 代理刷新间隔 ms，0 禁用
+ * @param {number} [opts.perColo=3] - 每个 CF colo 保留的健康代理路线数，0 禁用
+ * @param {number} [opts.candidateLimit] - 进入 Worker 健康检查的代理候选上限
+ * @param {string} [opts.reputationFile] - 可选信誉 JSON 文件
+ * @param {Object} [opts.reputationStore] - 可选信誉 store
+ * @param {Array} [opts.preferredPatterns] - 可选优选规则
  * @param {number} [opts.timeout=25000] - RoutePool 请求超时
  * @param {number} [opts.retries=2] - RoutePool 重试次数
  * @param {string} [opts.token] - Worker 鉴权 token
@@ -37,7 +42,9 @@ export async function createPool({
   sources,
   crawlFastOnly = false,
   maxProxyRoutes = 20,
-  refreshInterval = 300000,
+  refreshInterval = 15 * 60 * 1000,
+  perColo = 3,
+  candidateLimit,
   timeout = 25000,
   retries = 2,
   token,
@@ -47,6 +54,9 @@ export async function createPool({
   requireProxyRoutes = false,
   maxFails = 3,
   cooldownMs = 60000,
+  reputationFile,
+  reputationStore,
+  preferredPatterns,
   log = () => {},
   _transport,
 } = {}) {
@@ -57,6 +67,8 @@ export async function createPool({
   const workerHost = new URL(baseWorkerUrl).hostname;
   const routes = [];
   let healthySources = [];
+  const repStore = reputationStore || createProxyReputationStore({ filePath: reputationFile });
+  const selectedCandidateLimit = candidateLimit || Math.max(maxProxyRoutes * 10, 300);
 
   // SNI 路线（stable）
   const sniList = sni ? (Array.isArray(sni) ? sni : [sni]) : [];
@@ -83,7 +95,11 @@ export async function createPool({
     logSourceHealth(result.sourceStats, log);
     log(`Crawled: ${result.proxies.length} verified proxies`);
 
-    const proxyRoutes = proxiesToRoutes(result.proxyMeta, baseWorkerUrl, maxProxyRoutes);
+    const proxyRoutes = proxiesToRoutes(result.proxyMeta, baseWorkerUrl, selectedCandidateLimit, {
+      candidateLimit: selectedCandidateLimit,
+      reputationStore: repStore,
+      preferredPatterns,
+    });
     routes.push(...proxyRoutes);
     if (proxyRoutes.length) log(`Proxy routes: ${proxyRoutes.length}`);
   }
@@ -94,10 +110,24 @@ export async function createPool({
     );
   }
 
-  const poolConfig = { routes, timeout, retries, token, strategy, maxFails, cooldownMs };
+  const poolConfig = {
+    routes,
+    timeout,
+    retries,
+    token,
+    strategy,
+    maxFails,
+    cooldownMs,
+    perColo,
+    onRouteSuccess: (route, details) => reportRouteSuccess(repStore, route, details),
+    onProxyFailure: (_route, details) => reportProxyFailure(repStore, details),
+  };
   if (_transport) poolConfig._transport = _transport;
   const pool = new RoutePool(poolConfig);
   await pool.init();
+  if (crawl) {
+    pool.updateProxyRoutes(exportHealthyProxyRoutes(pool, perColo, maxProxyRoutes));
+  }
   if (crawl && requireProxyRoutes && pool.status().routes.filter(r => r.volatile && r.healthy).length === 0) {
     throw new Error('No healthy proxy routes after crawl');
   }
@@ -140,9 +170,25 @@ export async function createPool({
         }
         healthySources = result.sourceStats.filter(s => s.alive > 0).map(s => s.url);
         logSourceHealth(result.sourceStats, log);
-        const newRoutes = proxiesToRoutes(result.proxyMeta, baseWorkerUrl, maxProxyRoutes);
-        pool.updateProxyRoutes(newRoutes);
-        await pool.healthCheck();
+        const newRoutes = proxiesToRoutes(result.proxyMeta, baseWorkerUrl, selectedCandidateLimit, {
+          candidateLimit: selectedCandidateLimit,
+          reputationStore: repStore,
+          preferredPatterns,
+        });
+        const tempPool = new RoutePool({
+          ...poolConfig,
+          routes: newRoutes,
+          strategy,
+          _transport,
+        });
+        await tempPool.healthCheck();
+        const healthyProxyRoutes = exportHealthyProxyRoutes(tempPool, perColo, maxProxyRoutes);
+        if (healthyProxyRoutes.length === 0) {
+          if (requireProxyRoutes) throw new Error('No healthy proxy routes after refresh');
+          log('Refresh produced no healthy proxy routes; keeping existing routes');
+          return;
+        }
+        pool.updateProxyRoutes(healthyProxyRoutes);
         if (requireProxyRoutes && pool.status().routes.filter(r => r.volatile && r.healthy).length === 0) {
           throw new Error('No healthy proxy routes after refresh');
         }
@@ -200,13 +246,16 @@ function logSourceHealth(sourceStats, log) {
   log(`Healthy proxy sources: ${healthy.length}${names ? ` (${names}${healthy.length > 3 ? ', ...' : ''})` : ''}`);
 }
 
-function proxiesToRoutes(proxies, workerUrl, max) {
-  let list = proxies;
-  if (list.length > max) {
-    list = shuffle([...list]).slice(0, max);
-  }
+export function proxiesToRoutes(proxies, workerUrl, max, options = {}) {
+  let list = (proxies || [])
+    .map(proxy => scoreProxyCandidate(proxy, options))
+    .filter(proxy => proxy.url);
+  list.sort(compareProxyCandidate);
+  const limit = options.candidateLimit || max;
+  if (list.length > limit) list = list.slice(0, limit);
+  if (list.length > max) list = list.slice(0, max);
   return list.map(proxy => {
-    const url = typeof proxy === 'string' ? proxy : proxy.url;
+    const url = proxy.url;
     const m = url.match(/:\/\/([^:]+):(\d+)/);
     const label = m ? `${m[1]}-${m[2]}` : url.replace(/\W+/g, '-');
     return {
@@ -214,7 +263,67 @@ function proxiesToRoutes(proxies, workerUrl, max) {
       worker: workerUrl,
       proxy: url,
       volatile: true,
-      colo: typeof proxy === 'string' ? null : proxy.colo || null,
+      colo: proxy.colo || null,
+      qualityScore: proxy.qualityScore,
+      qualityReason: proxy.qualityReason,
+      reputationScore: proxy.reputationScore,
+      sourceCount: proxy.sourceCount,
     };
   });
+}
+
+function exportHealthyProxyRoutes(pool, perColo, maxRoutes = Infinity) {
+  const routes = pool._routes.filter(r => r.volatile && r.proxy && r.healthy);
+  const selected = perColo > 0 ? selectPerColo(routes, perColo) : [...routes].sort(compareRouteQuality);
+  return selected.slice(0, maxRoutes).map(r => ({
+    name: r.name,
+    worker: r.workerUrl,
+    proxy: r.proxy,
+    volatile: true,
+    colo: r.colo || null,
+    healthy: r.healthy,
+    healthMs: r._healthMs === Infinity ? null : r._healthMs,
+    qualityScore: r.qualityScore,
+    qualityReason: r.qualityReason,
+    reputationScore: r.reputationScore,
+    sourceCount: r.sourceCount,
+  }));
+}
+
+function selectPerColo(routes, perColo) {
+  const byColo = new Map();
+  for (const r of routes) {
+    const colo = r.colo || '__unknown__';
+    if (!byColo.has(colo)) byColo.set(colo, []);
+    byColo.get(colo).push(r);
+  }
+  const selected = [];
+  for (const group of byColo.values()) {
+    group.sort(compareRouteQuality);
+    selected.push(...group.slice(0, perColo));
+  }
+  return selected;
+}
+
+function compareProxyCandidate(a, b) {
+  return (b.qualityScore - a.qualityScore)
+    || (b.reputationScore - a.reputationScore)
+    || (b.sourceCount - a.sourceCount)
+    || String(a.url).localeCompare(String(b.url));
+}
+
+function compareRouteQuality(a, b) {
+  return (b.qualityScore - a.qualityScore)
+    || (b.reputationScore - a.reputationScore)
+    || (b.sourceCount - a.sourceCount)
+    || (a._healthMs - b._healthMs);
+}
+
+function reportRouteSuccess(store, route, details = {}) {
+  const proxy = details.proxy || route?.proxy;
+  if (proxy) store.reportSuccess(proxy, { colo: route?.colo || null, reason: details.phase || 'route-success' });
+}
+
+function reportProxyFailure(store, details = {}) {
+  if (details.proxy) store.reportFailure(details.proxy, { reason: details.error?.message || details.phase || 'proxy-failure' });
 }

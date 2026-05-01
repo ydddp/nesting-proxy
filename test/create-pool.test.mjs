@@ -8,7 +8,7 @@ function mockTransport(responses = {}) {
   const calls = [];
   const handler = async (type, keySource, options) => {
     calls.push({ type, key: keySource, options });
-    const key = keySource.split('/').pop().replace('/', '');
+    const key = keySource === '/cdn-cgi/trace' ? 'trace' : keySource.split('/').pop().replace('/', '');
     if (responses[key] instanceof Error) throw responses[key];
     return responses[key] || { status: 'ok' };
   };
@@ -22,6 +22,7 @@ function mockTransport(responses = {}) {
 
 function healthyTransport() {
   return mockTransport({
+    trace: 'colo=LAX\n',
     health: { status: 'ok' },
     ip: { origin: '1.2.3.4', cf_colo: 'LAX' },
   });
@@ -273,6 +274,39 @@ describe('createPool', () => {
     pool.destroy();
   });
 
+  it('perColo limits retained healthy proxy routes per colo', async () => {
+    const servers = [];
+    const ports = [];
+    for (let i = 0; i < 4; i++) {
+      const s = await startTcpServer();
+      servers.push(s);
+      ports.push(s.port);
+    }
+    const t = healthyTransport();
+    try {
+      mock.method(globalThis, 'fetch', async () =>
+        new Response(ports.map(p => `127.0.0.1:${p}`).join('\n'))
+      );
+
+      const pool = await createPool({
+        worker: 'https://w.workers.dev',
+        maxProxyRoutes: 4,
+        perColo: 2,
+        crawl: true,
+        sources: ['https://source.test/s5.txt'],
+        validation: 'tcp',
+        _transport: t,
+      });
+
+      const proxyRoutes = pool.status().routes.filter(r => r.volatile);
+      assert.equal(proxyRoutes.length, 2);
+      assert.ok(proxyRoutes.every(r => r.colo === 'LAX'));
+      pool.destroy();
+    } finally {
+      for (const s of servers) s.srv.close();
+    }
+  });
+
   it('worker 传 /proxy 端点时路线仍使用 base URL', async () => {
     const calls = [];
     const transport = {
@@ -361,6 +395,82 @@ describe('createPool', () => {
       pool.destroy();
     } finally {
       for (const s of servers) s.srv.close();
+    }
+  });
+
+  it('refresh keeps existing proxy routes when new routes are unhealthy', async () => {
+    const servers = [await startTcpServer(), await startTcpServer()];
+    let fetchCount = 0;
+    const transport = mockTransport({
+      trace: 'colo=LAX\n',
+      health: { status: 'ok' },
+      ip: { cf_colo: 'LAX' },
+    });
+    try {
+      mock.method(globalThis, 'fetch', async () => {
+        const body = fetchCount === 0
+          ? `127.0.0.1:${servers[0].port}\n`
+          : `127.0.0.1:${servers[1].port}\n`;
+        fetchCount++;
+        return new Response(body);
+      });
+
+      const pool = await createPool({
+        worker: 'https://w.workers.dev',
+        crawl: true,
+        sources: ['https://source.test/s5.txt'],
+        validation: 'tcp',
+        refreshInterval: 10,
+        log: () => {},
+        _transport: transport,
+      });
+      const originalProxy = pool._routes.find(r => r.proxy).proxy;
+      transport.calls.length = 0;
+      transport.proxyFetch = async (proxyUrl, host, path, opts) => {
+        transport.calls.push({ type: 'proxy', key: path, proxyUrl, host, options: opts });
+        if (path === '/cdn-cgi/trace') throw new Error('trace down');
+        return { status: 'ok' };
+      };
+
+      await new Promise(resolve => setTimeout(resolve, 40));
+
+      const proxyRoutes = pool._routes.filter(r => r.proxy);
+      assert.equal(proxyRoutes.length, 1);
+      assert.equal(proxyRoutes[0].proxy, originalProxy);
+      pool.destroy();
+    } finally {
+      for (const s of servers) s.srv.close();
+    }
+  });
+
+  it('records one reputation failure per proxy transport failure', async () => {
+    const s1 = await startTcpServer();
+    const failures = [];
+    const reputationStore = {
+      score() { return { score: 0, downgraded: false, reasons: [] }; },
+      reportSuccess() {},
+      reportFailure(proxy, details) { failures.push({ proxy, details }); },
+    };
+    const transport = mockTransport({ trace: new Error('trace down') });
+    try {
+      mock.method(globalThis, 'fetch', async () => new Response(`127.0.0.1:${s1.port}\n`));
+
+      await assert.rejects(
+        () => createPool({
+          worker: 'https://w.workers.dev',
+          crawl: true,
+          sources: ['https://source.test/s5.txt'],
+          validation: 'tcp',
+          reputationStore,
+          _transport: transport,
+        }),
+        /No healthy routes/,
+      );
+
+      assert.equal(failures.length, 1);
+      assert.equal(failures[0].proxy, `socks5://127.0.0.1:${s1.port}`);
+    } finally {
+      s1.srv.close();
     }
   });
 
