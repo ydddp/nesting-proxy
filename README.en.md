@@ -27,6 +27,8 @@ const pool = await createPool({
   sni: ['203.0.113.10'],
   crawl: true,
   prefilter: 'cloudflare-trace',
+  perColo: 3,
+  reputationFile: './proxy-reputation.json',
   requireProxyRoutes: true,
 });
 
@@ -41,10 +43,26 @@ pool.destroy();
 - **`pool.fetch(url, opts?)`** — Proxied request with round-robin + retry; `opts.route` pins a route
 - **`pool.status()`** — Route status overview
 - **`crawlProxies(opts)`** — Crawl and validate SOCKS5 proxies locally
+- **`parseProxy(url)`** — Parse a proxy URL into protocol, host, port, and `/16` subnet
+- **`scoreProxyCandidate(meta, opts?)`** — Score proxy candidates by port, subnet, source count, and reputation
+- **`createProxyReputationStore(opts?)`** — Create an in-memory reputation store with optional `filePath` persistence
 - **`validateCloudflareTrace(proxy, opts?)`** — Request Cloudflare trace through a proxy and return colo
 - **`deployCfWorkers(config)`** — Deploy Workers via API
 
 Subpath imports: `nesting-proxy/auth`, `nesting-proxy/validation`, `nesting-proxy/deploy`, `nesting-proxy/worker`
+
+### `createPool` health selection options
+
+Since 0.2.2, proxy routes run Cloudflare trace before Worker `/health`, reducing Worker requests spent on invalid proxies. The default refresh interval is 15 minutes. If a refresh fails, or all new proxy routes are unhealthy, the pool keeps the existing healthy proxy routes.
+
+Common options:
+
+- `refreshInterval` — Proxy refresh interval, default `15 * 60 * 1000`; pass `0` to disable auto-refresh
+- `perColo` — Healthy proxy routes to keep per CF colo, default `3`; pass `0` to disable colo limiting
+- `candidateLimit` — Maximum proxy candidates sent to Worker health checks, default `Math.max(maxProxyRoutes * 10, 300)`
+- `reputationFile` — Optional JSON file for persisted proxy success/failure reputation
+- `reputationStore` — Custom reputation store for application-managed persistence
+- `preferredPatterns` — Custom preference rules; defaults favor stable pool traits such as `:4145`, `156.244:20002`, `192.111/192.252`, and `68.71/142.54`
 
 ## License
 
