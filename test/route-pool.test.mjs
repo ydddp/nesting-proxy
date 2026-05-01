@@ -231,6 +231,28 @@ describe('RoutePool', () => {
       assert.equal(pool.status().healthy, 0);
       assert.deepStrictEqual(transport.calls.map(c => c.path), ['/cdn-cgi/trace']);
     });
+
+    it('does not record proxy failure when trace passes but Worker health fails', async () => {
+      const proxyFailures = [];
+      const transport = mockTransport({ trace: 'colo=LAX\n', health: new Error('worker down') });
+      const pool = new RoutePool({
+        routes: [
+          { name: 'p-a', worker: 'https://a.workers.dev', proxy: 'http://1.2.3.4:80', volatile: true },
+          { name: 'p-b', worker: 'https://b.workers.dev', proxy: 'http://1.2.3.4:80', volatile: true },
+        ],
+        onProxyFailure(route, details) { proxyFailures.push({ route: route.name, details }); },
+        _transport: transport,
+      });
+
+      await pool.healthCheck();
+
+      assert.equal(pool.status().healthy, 0);
+      assert.equal(proxyFailures.length, 0);
+      assert.deepStrictEqual(
+        transport.calls.filter(c => c.path === '/health').map(c => c.host),
+        ['a.workers.dev', 'b.workers.dev'],
+      );
+    });
   });
 
   describe('status', () => {
@@ -252,6 +274,12 @@ describe('RoutePool', () => {
       assert.equal(s.routes[0].healthMs, null);
       assert.equal(s.routes[0].failCount, 0);
       assert.equal(s.routes[0].disabledUntil, null);
+      assert.equal(s.routes[0].worker, 'a-workers-dev');
+      assert.equal(s.routes[0].workerUrl, 'https://a.workers.dev');
+      assert.equal(s.routes[0].workerHost, 'a.workers.dev');
+      assert.equal(s.routes[0].type, 'direct');
+      assert.equal(s.routes[1].worker, 'b-workers-dev');
+      assert.equal(s.routes[1].type, 'sni');
       assert.equal(s.strategy, 'round-robin');
     });
   });
@@ -271,6 +299,8 @@ describe('RoutePool', () => {
       assert.equal(res.status, 200);
       assert.equal(res.ok, true);
       assert.equal(res.route, 'direct');
+      assert.equal(res.worker, 'a-workers-dev');
+      assert.equal(res.workerUrl, 'https://a.workers.dev');
     });
 
     it('retries on different route on failure', async () => {

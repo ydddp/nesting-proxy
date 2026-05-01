@@ -48,6 +48,17 @@ describe('createPool', () => {
     await assert.rejects(() => createPool({}), /worker is required/);
   });
 
+  it('worker 和 workers 不能同时传', async () => {
+    await assert.rejects(
+      () => createPool({
+        worker: 'https://w.workers.dev',
+        workers: ['https://w2.workers.dev'],
+        crawl: false,
+      }),
+      /either worker or workers/,
+    );
+  });
+
   it('纯 SNI 模式 (crawl: false)', async () => {
     const t = healthyTransport();
     const pool = await createPool({
@@ -75,6 +86,40 @@ describe('createPool', () => {
 
     assert.equal(pool.status().total, 1);
     assert.equal(pool.status().routes[0].name, 'sni-10.0.0.1');
+    pool.destroy();
+  });
+
+  it('workers 数组默认生成 SNI cross-product 路线', async () => {
+    const t = healthyTransport();
+    const pool = await createPool({
+      workers: ['https://w1.workers.dev', 'https://w2.workers.dev'],
+      sni: ['10.0.0.1', '10.0.0.2'],
+      crawl: false,
+      _transport: t,
+    });
+
+    const routes = pool.status().routes;
+    assert.equal(routes.length, 4);
+    assert.deepStrictEqual(new Set(routes.map(r => r.worker)), new Set(['w1-workers-dev', 'w2-workers-dev']));
+    assert.ok(routes.every(r => r.type === 'sni'));
+    pool.destroy();
+  });
+
+  it('direct: true 为每个 Worker 创建 direct route', async () => {
+    const t = healthyTransport();
+    const pool = await createPool({
+      workers: [
+        { name: 'east', url: 'https://east.workers.dev' },
+        { name: 'west', url: 'https://west.workers.dev' },
+      ],
+      direct: true,
+      crawl: false,
+      _transport: t,
+    });
+
+    const routes = pool.status().routes;
+    assert.deepStrictEqual(routes.map(r => r.name).sort(), ['direct-east', 'direct-west']);
+    assert.ok(routes.every(r => r.type === 'direct'));
     pool.destroy();
   });
 
@@ -159,6 +204,36 @@ describe('createPool', () => {
     }
   });
 
+  it('crawlViaWorker round-robin 用多个 Worker /proxy 抓源', async () => {
+    const s1 = await startTcpServer();
+    const t = healthyTransport();
+    const fetchUrls = [];
+    try {
+      mock.method(globalThis, 'fetch', async (url) => {
+        fetchUrls.push(url);
+        return workerEnvelope(`127.0.0.1:${s1.port}\n`);
+      });
+
+      const pool = await createPool({
+        workers: ['https://w1.workers.dev', 'https://w2.workers.dev'],
+        crawl: true,
+        crawlViaWorker: true,
+        crawlWorkerStrategy: 'round-robin',
+        sources: ['https://source.test/one.txt', 'https://source.test/two.txt'],
+        validation: 'tcp',
+        _transport: t,
+      });
+
+      assert.deepStrictEqual(fetchUrls, [
+        'https://w1.workers.dev/proxy',
+        'https://w2.workers.dev/proxy',
+      ]);
+      pool.destroy();
+    } finally {
+      s1.srv.close();
+    }
+  });
+
   it('混合模式 SNI + crawl 代理都出现', async () => {
     const s1 = await startTcpServer();
     const t = healthyTransport();
@@ -212,6 +287,74 @@ describe('createPool', () => {
       const proxyRoutes = pool.status().routes.filter(r => r.volatile);
       assert.ok(proxyRoutes.length <= 3);
       assert.ok(proxyRoutes.length > 0);
+      pool.destroy();
+    } finally {
+      for (const s of servers) s.srv.close();
+    }
+  });
+
+  it('proxy 默认 assign 到多个 Worker 且不随 Worker 数倍增', async () => {
+    const servers = [];
+    const ports = [];
+    for (let i = 0; i < 4; i++) {
+      const s = await startTcpServer();
+      servers.push(s);
+      ports.push(s.port);
+    }
+    const t = healthyTransport();
+    try {
+      mock.method(globalThis, 'fetch', async () =>
+        new Response(ports.map(p => `127.0.0.1:${p}`).join('\n'))
+      );
+
+      const pool = await createPool({
+        workers: [
+          { name: 'a', url: 'https://a.workers.dev' },
+          { name: 'b', url: 'https://b.workers.dev' },
+        ],
+        maxProxyRoutes: 4,
+        perColo: 0,
+        crawl: true,
+        sources: ['https://source.test/s5.txt'],
+        validation: 'tcp',
+        _transport: t,
+      });
+
+      const proxyRoutes = pool.status().routes.filter(r => r.type === 'proxy');
+      assert.equal(proxyRoutes.length, 4);
+      assert.deepStrictEqual(new Set(proxyRoutes.map(r => r.worker)), new Set(['a', 'b']));
+      pool.destroy();
+    } finally {
+      for (const s of servers) s.srv.close();
+    }
+  });
+
+  it('proxy cross-product 模式生成 Worker x proxy 路线', async () => {
+    const servers = [await startTcpServer(), await startTcpServer()];
+    const t = healthyTransport();
+    try {
+      mock.method(globalThis, 'fetch', async () =>
+        new Response(servers.map(s => `127.0.0.1:${s.port}`).join('\n'))
+      );
+
+      const pool = await createPool({
+        workers: [
+          { name: 'a', url: 'https://a.workers.dev' },
+          { name: 'b', url: 'https://b.workers.dev' },
+        ],
+        proxyWorkerMode: 'cross-product',
+        maxProxyRoutes: 4,
+        perColo: 0,
+        crawl: true,
+        sources: ['https://source.test/s5.txt'],
+        validation: 'tcp',
+        _transport: t,
+      });
+
+      const proxyRoutes = pool.status().routes.filter(r => r.type === 'proxy');
+      assert.equal(proxyRoutes.length, 4);
+      assert.deepStrictEqual(new Set(proxyRoutes.map(r => r.worker)), new Set(['a', 'b']));
+      assert.equal(new Set(proxyRoutes.map(r => r.name)).size, 4);
       pool.destroy();
     } finally {
       for (const s of servers) s.srv.close();

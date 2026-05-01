@@ -1,15 +1,21 @@
 // src/create-pool.mjs
 // 便捷 API：一行创建带自动刷新的 RoutePool
 import { RoutePool } from './route-pool.mjs';
-import { crawlProxies, urlLabel } from './crawl-proxies.mjs';
+import { ALL_SOURCES, FAST_SOURCES, crawlProxies, urlLabel } from './crawl-proxies.mjs';
 import { workerBaseUrl, proxyEndpoint } from './worker-url.mjs';
 import { createProxyReputationStore, scoreProxyCandidate } from './proxy-reputation.mjs';
 
 /**
  * 创建并初始化 RoutePool，可选自动爬取代理 + 定时刷新
  * @param {Object} opts
- * @param {string} opts.worker - CF Worker URL（必填）
+ * @param {string} [opts.worker] - CF Worker URL（单 Worker 模式）
+ * @param {Array<string|{name?: string, url: string, weight?: number}>} [opts.workers] - CF Worker URL 列表（多 Worker 模式）
  * @param {string|string[]} [opts.sni] - SNI 中继 VPS IP（单个或数组）
+ * @param {boolean} [opts.direct=false] - 是否为每个 Worker 创建 direct route
+ * @param {'assign'|'cross-product'} [opts.proxyWorkerMode='assign'] - proxy 路线如何分配到 Worker
+ * @param {'cross-product'|'assign'} [opts.sniWorkerMode='cross-product'] - SNI 路线如何分配到 Worker
+ * @param {'primary'|'round-robin'} [opts.crawlWorkerStrategy='primary'] - crawlViaWorker 时使用哪个 Worker 抓源
+ * @param {'round-robin'|'weighted'} [opts.workerStrategy='round-robin'] - route 生成阶段的 Worker 分配策略
  * @param {boolean} [opts.crawl=true] - 是否爬取 SOCKS5 代理
  * @param {boolean} [opts.crawlViaWorker=false] - 是否通过 Worker /proxy 抓代理源（默认本机抓源）
  * @param {string[]} [opts.sources] - 自定义 SOCKS5 源列表
@@ -36,7 +42,13 @@ import { createProxyReputationStore, scoreProxyCandidate } from './proxy-reputat
  */
 export async function createPool({
   worker,
+  workers,
   sni,
+  direct = false,
+  proxyWorkerMode = 'assign',
+  sniWorkerMode = 'cross-product',
+  crawlWorkerStrategy = 'primary',
+  workerStrategy = 'round-robin',
   crawl = true,
   crawlViaWorker = false,
   sources,
@@ -60,29 +72,47 @@ export async function createPool({
   log = () => {},
   _transport,
 } = {}) {
-  if (!worker) throw new Error('worker is required');
+  const workerList = normalizeWorkers({ worker, workers });
+  validateMode('proxyWorkerMode', proxyWorkerMode, ['assign', 'cross-product']);
+  validateMode('sniWorkerMode', sniWorkerMode, ['assign', 'cross-product']);
+  validateMode('crawlWorkerStrategy', crawlWorkerStrategy, ['primary', 'round-robin']);
+  validateMode('workerStrategy', workerStrategy, ['round-robin', 'weighted']);
 
-  const baseWorkerUrl = workerBaseUrl(worker);
-  const crawlerWorkerUrl = proxyEndpoint(worker);
-  const workerHost = new URL(baseWorkerUrl).hostname;
+  const primaryWorker = workerList[0];
   const routes = [];
   let healthySources = [];
   const repStore = reputationStore || createProxyReputationStore({ filePath: reputationFile });
   const selectedCandidateLimit = candidateLimit || Math.max(maxProxyRoutes * 10, 300);
+  const workerPicker = createWorkerPicker(workerList, workerStrategy);
+
+  // Worker direct routes are opt-in to preserve old createPool behavior.
+  if (direct) {
+    for (const w of workerList) {
+      routes.push(routeForWorker({
+        worker: w,
+        name: `direct-${w.name}`,
+      }));
+    }
+    log(`Direct Workers: ${workerList.length} routes`);
+  }
 
   // SNI 路线（stable）
   const sniList = sni ? (Array.isArray(sni) ? sni : [sni]) : [];
-  for (const ip of sniList) {
-    routes.push({ name: `sni-${ip}`, worker: baseWorkerUrl, sni: ip });
+  for (const item of expandSniRoutes(sniList, workerList, sniWorkerMode, workerPicker)) {
+    routes.push(routeForWorker({
+      worker: item.worker,
+      name: workerList.length === 1 ? `sni-${item.sni}` : `sni-${item.worker.name}-${item.sni}`,
+      sni: item.sni,
+    }));
   }
-  if (sniList.length) log(`SNI: ${sniList.length} routes`);
+  if (sniList.length) log(`SNI: ${routes.filter(r => r.sni).length} routes`);
 
   // 爬取代理路线（volatile）
   if (crawl) {
     log(crawlViaWorker ? 'Crawling SOCKS5 proxy sources via Worker...' : 'Crawling SOCKS5 proxy sources locally...');
     const result = await crawlProxyBatch({
-      workerUrl: crawlViaWorker ? crawlerWorkerUrl : null,
-      workerHost,
+      workerUrls: crawlViaWorker ? crawlerWorkerUrls(workerList, crawlWorkerStrategy) : null,
+      workerHost: primaryWorker.host,
       sources,
       fastOnly: crawlFastOnly,
       token,
@@ -95,10 +125,12 @@ export async function createPool({
     logSourceHealth(result.sourceStats, log);
     log(`Crawled: ${result.proxies.length} verified proxies`);
 
-    const proxyRoutes = proxiesToRoutes(result.proxyMeta, baseWorkerUrl, selectedCandidateLimit, {
+    const proxyRoutes = proxiesToRoutes(result.proxyMeta, workerList, selectedCandidateLimit, {
       candidateLimit: selectedCandidateLimit,
       reputationStore: repStore,
       preferredPatterns,
+      workerMode: proxyWorkerMode,
+      workerStrategy,
     });
     routes.push(...proxyRoutes);
     if (proxyRoutes.length) log(`Proxy routes: ${proxyRoutes.length}`);
@@ -143,8 +175,8 @@ export async function createPool({
       try {
         log('Refreshing proxies...');
         let result = await crawlProxyBatch({
-          workerUrl: crawlViaWorker ? crawlerWorkerUrl : null,
-          workerHost,
+          workerUrls: crawlViaWorker ? crawlerWorkerUrls(workerList, crawlWorkerStrategy) : null,
+          workerHost: primaryWorker.host,
           sources: healthySources.length ? healthySources : sources,
           fastOnly: crawlFastOnly,
           token,
@@ -157,8 +189,8 @@ export async function createPool({
           log('Healthy proxy sources produced 0 proxies; retrying all sources...');
           healthySources = [];
           result = await crawlProxyBatch({
-            workerUrl: crawlViaWorker ? crawlerWorkerUrl : null,
-            workerHost,
+            workerUrls: crawlViaWorker ? crawlerWorkerUrls(workerList, crawlWorkerStrategy) : null,
+            workerHost: primaryWorker.host,
             sources,
             fastOnly: crawlFastOnly,
             token,
@@ -170,10 +202,12 @@ export async function createPool({
         }
         healthySources = result.sourceStats.filter(s => s.alive > 0).map(s => s.url);
         logSourceHealth(result.sourceStats, log);
-        const newRoutes = proxiesToRoutes(result.proxyMeta, baseWorkerUrl, selectedCandidateLimit, {
+        const newRoutes = proxiesToRoutes(result.proxyMeta, workerList, selectedCandidateLimit, {
           candidateLimit: selectedCandidateLimit,
           reputationStore: repStore,
           preferredPatterns,
+          workerMode: proxyWorkerMode,
+          workerStrategy,
         });
         const tempPool = new RoutePool({
           ...poolConfig,
@@ -215,7 +249,7 @@ export async function createPool({
 }
 
 async function crawlProxyBatch({
-  workerUrl,
+  workerUrls,
   workerHost,
   sources,
   fastOnly,
@@ -225,18 +259,37 @@ async function crawlProxyBatch({
   detailed,
   log,
 }) {
-  return crawlProxies({
-    workerUrl,
+  const list = normalizeWorkerUrls(workerUrls);
+  if (list.length <= 1) {
+    return crawlProxies({
+      workerUrl: list[0] || null,
+      workerHost,
+      sources,
+      fastOnly,
+      token,
+      validation,
+      prefilter,
+      detailed,
+      onSource(url, count) { log(`  ${urlLabel(url)}: +${count}`); },
+      onSourceError(url, err) { log(`  ${urlLabel(url)}: failed (${err.message})`); },
+    });
+  }
+
+  const srcList = sources || (fastOnly ? FAST_SOURCES : ALL_SOURCES);
+  const batches = await Promise.all(srcList.map((source, i) => crawlProxies({
+    workerUrl: list[i % list.length],
     workerHost,
-    sources,
-    fastOnly,
+    sources: [source],
+    fastOnly: false,
     token,
     validation,
     prefilter,
     detailed,
     onSource(url, count) { log(`  ${urlLabel(url)}: +${count}`); },
     onSourceError(url, err) { log(`  ${urlLabel(url)}: failed (${err.message})`); },
-  });
+  })));
+
+  return mergeCrawlResults(batches, detailed);
 }
 
 function logSourceHealth(sourceStats, log) {
@@ -246,7 +299,10 @@ function logSourceHealth(sourceStats, log) {
   log(`Healthy proxy sources: ${healthy.length}${names ? ` (${names}${healthy.length > 3 ? ', ...' : ''})` : ''}`);
 }
 
-export function proxiesToRoutes(proxies, workerUrl, max, options = {}) {
+export function proxiesToRoutes(proxies, workerOrWorkers, max, options = {}) {
+  const workerList = Array.isArray(workerOrWorkers)
+    ? workerOrWorkers.map(w => normalizeWorker(w))
+    : normalizeWorkers({ worker: workerOrWorkers });
   let list = (proxies || [])
     .map(proxy => scoreProxyCandidate(proxy, options))
     .filter(proxy => proxy.url);
@@ -254,13 +310,21 @@ export function proxiesToRoutes(proxies, workerUrl, max, options = {}) {
   const limit = options.candidateLimit || max;
   if (list.length > limit) list = list.slice(0, limit);
   if (list.length > max) list = list.slice(0, max);
-  return list.map(proxy => {
+  const workerMode = options.workerMode || 'assign';
+  const picker = createWorkerPicker(workerList, options.workerStrategy || 'round-robin');
+  const routeInputs = workerMode === 'cross-product'
+    ? list.flatMap(proxy => workerList.map(worker => ({ proxy, worker }))).slice(0, max)
+    : list.map(proxy => ({ proxy, worker: picker.next() }));
+
+  return routeInputs.map(({ proxy, worker }) => {
     const url = proxy.url;
     const m = url.match(/:\/\/([^:]+):(\d+)/);
     const label = m ? `${m[1]}-${m[2]}` : url.replace(/\W+/g, '-');
+    const name = workerList.length === 1 ? `proxy-${label}` : `proxy-${worker.name}-${label}`;
     return {
-      name: `proxy-${label}`,
-      worker: workerUrl,
+      name,
+      worker: worker.url,
+      workerName: worker.name,
       proxy: url,
       volatile: true,
       colo: proxy.colo || null,
@@ -278,6 +342,7 @@ function exportHealthyProxyRoutes(pool, perColo, maxRoutes = Infinity) {
   return selected.slice(0, maxRoutes).map(r => ({
     name: r.name,
     worker: r.workerUrl,
+    workerName: r.workerName,
     proxy: r.proxy,
     volatile: true,
     colo: r.colo || null,
@@ -326,4 +391,123 @@ function reportRouteSuccess(store, route, details = {}) {
 
 function reportProxyFailure(store, details = {}) {
   if (details.proxy) store.reportFailure(details.proxy, { reason: details.error?.message || details.phase || 'proxy-failure' });
+}
+
+function normalizeWorkers({ worker, workers } = {}) {
+  if (worker && workers) throw new Error('Provide either worker or workers, not both');
+  const raw = workers || (worker ? [worker] : null);
+  if (!Array.isArray(raw) || raw.length === 0) throw new Error('worker is required (or provide workers)');
+  const seen = new Map();
+  return raw.map(item => {
+    const normalized = normalizeWorker(item);
+    const baseName = normalized.name;
+    const count = seen.get(baseName) || 0;
+    seen.set(baseName, count + 1);
+    return {
+      ...normalized,
+      name: count === 0 ? baseName : `${baseName}-${count + 1}`,
+    };
+  });
+}
+
+function normalizeWorker(item) {
+  const input = typeof item === 'string' ? { url: item } : item || {};
+  if (!input.url) throw new Error('worker url is required');
+  const baseUrl = workerBaseUrl(input.url);
+  const host = new URL(baseUrl).hostname;
+  const name = input.name || host.replace(/[^a-zA-Z0-9]+/g, '-').replace(/^-|-$/g, '').toLowerCase();
+  return {
+    name,
+    url: baseUrl,
+    baseUrl,
+    host,
+    weight: Math.max(1, Number(input.weight || 1)),
+  };
+}
+
+function routeForWorker({ worker, name, sni = null }) {
+  return {
+    name,
+    worker: worker.url,
+    workerName: worker.name,
+    ...(sni ? { sni } : {}),
+  };
+}
+
+function expandSniRoutes(sniList, workers, mode, picker) {
+  if (mode === 'assign') {
+    return sniList.map(sni => ({ sni, worker: picker.next() }));
+  }
+  return workers.flatMap(worker => sniList.map(sni => ({ sni, worker })));
+}
+
+function createWorkerPicker(workers, strategy = 'round-robin') {
+  const pool = strategy === 'weighted'
+    ? workers.flatMap(w => Array.from({ length: w.weight }, () => w))
+    : workers;
+  let idx = 0;
+  return {
+    next() {
+      const worker = pool[idx % pool.length];
+      idx++;
+      return worker;
+    },
+  };
+}
+
+function crawlerWorkerUrls(workers, strategy) {
+  if (strategy === 'round-robin') return workers.map(w => proxyEndpoint(w.url));
+  return [proxyEndpoint(workers[0].url)];
+}
+
+function normalizeWorkerUrls(urls) {
+  if (!urls) return [];
+  return Array.isArray(urls) ? urls.filter(Boolean) : [urls];
+}
+
+function mergeCrawlResults(results, detailed) {
+  const proxyMap = new Map();
+  const sourceStats = [];
+  const sourceIndex = new Map();
+
+  for (const result of results) {
+    const proxies = Array.isArray(result) ? result : result?.proxies || [];
+    const stats = Array.isArray(result?.sourceStats) ? result.sourceStats : result._sourceStats || [];
+    const meta = Array.isArray(result?.proxyMeta) ? result.proxyMeta : result._proxyMeta || [];
+
+    for (const s of stats) {
+      if (!sourceIndex.has(s.url)) {
+        sourceIndex.set(s.url, sourceStats.length);
+        sourceStats.push({ url: s.url, fetched: 0, alive: 0 });
+      }
+      const target = sourceStats[sourceIndex.get(s.url)];
+      target.fetched += Number(s.fetched || 0);
+      target.alive += Number(s.alive || 0);
+    }
+
+    for (const url of proxies) {
+      if (!proxyMap.has(url)) proxyMap.set(url, { url, sources: new Set(), colo: null });
+    }
+    for (const m of meta) {
+      if (!m?.url) continue;
+      if (!proxyMap.has(m.url)) proxyMap.set(m.url, { url: m.url, sources: new Set(), colo: null });
+      const target = proxyMap.get(m.url);
+      if (m.colo && !target.colo) target.colo = m.colo;
+      for (const source of m.sources || []) target.sources.add(source);
+    }
+  }
+
+  const proxyMeta = [...proxyMap.values()].map(m => ({
+    ...m,
+    sources: [...m.sources],
+  }));
+  const proxies = proxyMeta.map(m => m.url);
+  if (detailed) return { proxies, sourceStats, proxyMeta };
+  Object.defineProperty(proxies, '_sourceStats', { value: sourceStats, enumerable: false });
+  Object.defineProperty(proxies, '_proxyMeta', { value: proxyMeta, enumerable: false });
+  return proxies;
+}
+
+function validateMode(name, value, allowed) {
+  if (!allowed.includes(value)) throw new Error(`Unsupported ${name}: ${value}`);
 }

@@ -37,10 +37,12 @@ export class RoutePool {
   }
 
   _parseRoute(r) {
+    const workerHost = new URL(r.worker).hostname;
     return {
       name: r.name,
       workerUrl: r.worker,
-      workerHost: new URL(r.worker).hostname,
+      workerHost,
+      workerName: r.workerName || r.workerLabel || workerNameFromHost(workerHost),
       sniProxy: r.sni || null,
       proxy: r.proxy || null,
       volatile: r.volatile || false,
@@ -159,7 +161,6 @@ export class RoutePool {
       route.healthy = false;
       route._healthMs = Infinity;
       this._recordRouteFailure(route, { phase: 'worker-health', error: e });
-      if (route.proxy) this._recordProxyFailure(route, route.proxy, e, { phase: 'worker-health' });
     }
   }
 
@@ -280,6 +281,8 @@ export class RoutePool {
 
         const resp = parseResponse(json);
         resp.route = route.name;
+        resp.worker = route.workerName;
+        resp.workerUrl = route.workerUrl;
         this._recordRouteSuccess(route);
         return resp;
       } catch (e) {
@@ -348,6 +351,10 @@ export class RoutePool {
       routes: this._routes.map(r => ({
         name: r.name,
         healthy: r.healthy,
+        worker: r.workerName,
+        workerUrl: r.workerUrl,
+        workerHost: r.workerHost,
+        type: r.proxy ? 'proxy' : r.sniProxy ? 'sni' : 'direct',
         colo: r.colo,
         sni: !!r.sniProxy,
         proxy: !!r.proxy,
@@ -370,4 +377,8 @@ function compareRouteQuality(a, b) {
     || (b.sourceCount - a.sourceCount)
     || (a._traceMs - b._traceMs)
     || (a._healthMs - b._healthMs);
+}
+
+function workerNameFromHost(host) {
+  return host.replace(/[^a-zA-Z0-9]+/g, '-').replace(/^-|-$/g, '').toLowerCase();
 }

@@ -33,7 +33,7 @@ const pool = await createPool({
 });
 
 const res = await pool.fetch('https://api.example.com/data');
-console.log(res.status, res.body, res.route, res.colo);
+console.log(res.status, res.body, res.route, res.worker, res.colo);
 pool.destroy();
 ```
 
@@ -63,6 +63,37 @@ Common options:
 - `reputationFile` — Optional JSON file for persisted proxy success/failure reputation
 - `reputationStore` — Custom reputation store for application-managed persistence
 - `preferredPatterns` — Custom preference rules; defaults favor stable pool traits such as `:4145`, `156.244:20002`, `192.111/192.252`, and `68.71/142.54`
+
+### Multi-Worker distribution
+
+Since 0.3.0, `createPool()` can use multiple Workers. The existing `worker: string` API remains compatible; new deployments can pass `workers` so Worker becomes the first routing dimension, then direct / SNI / SOCKS5 proxy are layered underneath it.
+
+```javascript
+const pool = await createPool({
+  workers: [
+    { name: 'jp', url: 'https://jp.example.workers.dev', weight: 2 },
+    { name: 'us', url: 'https://us.example.workers.dev' },
+  ],
+  direct: true,
+  sni: ['203.0.113.10', '203.0.113.11'],
+  crawl: true,
+  proxyWorkerMode: 'assign',
+  sniWorkerMode: 'cross-product',
+  crawlViaWorker: true,
+  crawlWorkerStrategy: 'round-robin',
+});
+```
+
+Multi-Worker options:
+
+- `workers` — `string[]` or `{ name?, url, weight? }[]`; do not pass it together with `worker`
+- `direct` — Default `false`; set `true` to create one direct route per Worker
+- `proxyWorkerMode` — Default `'assign'`; proxy routes are assigned by round-robin/weight and do not multiply by Worker count. Use `'cross-product'` for `workers x proxies`
+- `sniWorkerMode` — Default `'cross-product'`; SNI lists are usually small, so this gives cheap Worker/colo diversity
+- `workerStrategy` — Worker assignment strategy for route generation: `'round-robin'` or `'weighted'`
+- `crawlWorkerStrategy` — With `crawlViaWorker`, use `'primary'` or `'round-robin'` when fetching proxy sources
+
+`pool.status().routes[]` includes `worker`, `workerUrl`, `workerHost`, and `type`. `pool.fetch()` responses include `route`, `worker`, and `workerUrl`.
 
 ## License
 

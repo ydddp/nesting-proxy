@@ -33,7 +33,7 @@ const pool = await createPool({
 });
 
 const res = await pool.fetch('https://api.example.com/data');
-console.log(res.status, res.body, res.route, res.colo);
+console.log(res.status, res.body, res.route, res.worker, res.colo);
 pool.destroy();
 ```
 
@@ -63,6 +63,37 @@ pool.destroy();
 - `reputationFile` — 可选 JSON 文件，用于持久化代理成功/失败信誉
 - `reputationStore` — 自定义信誉库，适合应用自行管理存储
 - `preferredPatterns` — 自定义优选规则；默认优先 `:4145`、`156.244:20002`、`192.111/192.252`、`68.71/142.54` 等稳定池特征
+
+### 多 Worker 分流
+
+0.3.0 起，`createPool()` 支持传入多个 Worker。旧的 `worker: string` 用法保持兼容；新项目可用 `workers` 把 Worker 作为第一维，再组合 direct / SNI / SOCKS5 proxy 出口方式。
+
+```javascript
+const pool = await createPool({
+  workers: [
+    { name: 'jp', url: 'https://jp.example.workers.dev', weight: 2 },
+    { name: 'us', url: 'https://us.example.workers.dev' },
+  ],
+  direct: true,
+  sni: ['203.0.113.10', '203.0.113.11'],
+  crawl: true,
+  proxyWorkerMode: 'assign',
+  sniWorkerMode: 'cross-product',
+  crawlViaWorker: true,
+  crawlWorkerStrategy: 'round-robin',
+});
+```
+
+多 Worker 选项：
+
+- `workers` — `string[]` 或 `{ name?, url, weight? }[]`；不要和 `worker` 同时传
+- `direct` — 默认 `false`；设为 `true` 时为每个 Worker 创建 direct route
+- `proxyWorkerMode` — 默认 `'assign'`，代理路线按 Worker 轮询/权重分配，数量不随 Worker 数倍增；`'cross-product'` 才生成 `workers x proxies`
+- `sniWorkerMode` — 默认 `'cross-product'`，SNI 数量通常较少，优先获得 Worker/colo 组合多样性
+- `workerStrategy` — route 生成阶段的 Worker 分配策略，支持 `'round-robin'` 和 `'weighted'`
+- `crawlWorkerStrategy` — `crawlViaWorker` 时使用 `'primary'` 或 `'round-robin'` 抓源
+
+`pool.status().routes[]` 会包含 `worker`、`workerUrl`、`workerHost`、`type`。`pool.fetch()` 返回值会包含 `route`、`worker`、`workerUrl`。
 
 ## License
 
